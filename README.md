@@ -143,6 +143,9 @@ For each screen dusk builds a gamma ramp: the identity ramp multiplied by the ni
 each channel and by a brightness scale, and hands it to Mutter. The scale goes from the `floor` (at
 0%) to 1 (at 100%), so the schedule can never turn a screen black unless you ask for `floor = 0`.
 
+- The daemon waits 15 seconds after starting before it touches the screens, so the desktop can settle.
+- Ramps are written to one screen at a time, at least 50 ms apart. If Mutter stops answering, dusk
+  suspends every change for 1 minute, doubling up to 10 minutes while it keeps timing out.
 - Changes are applied one point at a time, 40 ms apart, so a transition is gentle. After `dusk
   resume`, or when the daemon starts, the screens fade from normal to the scheduled look.
 - Every minute dusk reads the ramp back. If another program replaced it (a resume from sleep, a

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -390,5 +391,105 @@ func TestResumeFadesBackInGradually(t *testing.T) {
 	}
 	if _, _, blue := end(hist[0]); blue < 65535-700 {
 		t.Fatalf("the first ramp after resume jumped straight to blue = %d", blue)
+	}
+}
+
+type probe struct {
+	*gammatest.Fake
+	mu            sync.Mutex
+	busy, overlap bool
+	calls         int
+	hang          bool
+}
+
+func (p *probe) Set(ctx context.Context, o gamma.Output, r gamma.Ramp) error {
+	p.mu.Lock()
+	p.calls++
+	p.overlap = p.overlap || p.busy
+	p.busy = true
+	hang := p.hang
+	p.mu.Unlock()
+	time.Sleep(10 * time.Microsecond)
+	p.mu.Lock()
+	p.busy = false
+	p.mu.Unlock()
+	if hang {
+		return context.DeadlineExceeded
+	}
+	return p.Fake.Set(ctx, o, r)
+}
+
+func probeRig(t *testing.T, outs ...gamma.Output) (*rig, *probe) {
+	t.Helper()
+	r := newRig(t, parse(t, "", 50), at(12, 0), outs...)
+	p := &probe{Fake: r.g}
+	r.c.gamma = p
+	return r, p
+}
+
+func TestGammaWritesNeverOverlap(t *testing.T) {
+	twin := aoc
+	twin.CRTC, twin.Name = 1, "DP-2"
+	r, p := probeRig(t, aoc, twin)
+	r.tick()
+	if p.overlap {
+		t.Fatal("two screens were written at the same time")
+	}
+	if len(p.History(0)) == 0 || len(p.History(1)) == 0 {
+		t.Fatal("both screens should have been written")
+	}
+}
+
+func TestTimeoutSuspendsWritesWithBackoff(t *testing.T) {
+	r, p := probeRig(t)
+	p.hang = true
+	r.tick()
+	if p.calls != 1 {
+		t.Fatalf("calls = %d, want 1", p.calls)
+	}
+	r.clk.Add(baseStallWait - time.Second)
+	r.c.rescanNow.Store(true)
+	r.tick()
+	if p.calls != 1 {
+		t.Fatalf("calls while suspended = %d, want 1", p.calls)
+	}
+	r.clk.Add(2 * time.Second)
+	r.tick()
+	if p.calls != 2 {
+		t.Fatalf("calls after the wait = %d, want 2", p.calls)
+	}
+	r.clk.Add(baseStallWait + time.Second)
+	r.tick()
+	if p.calls != 2 {
+		t.Fatalf("the wait should have doubled, calls = %d", p.calls)
+	}
+	p.hang = false
+	r.clk.Add(baseStallWait)
+	r.tick()
+	if len(p.History(0)) == 0 || r.c.stalls != 0 {
+		t.Fatalf("writes should resume and reset the backoff, stalls = %d", r.c.stalls)
+	}
+}
+
+func TestRunSettlesBeforeTouchingTheScreens(t *testing.T) {
+	r := newRig(t, parse(t, "", 50), at(12, 0))
+	ctx, cancel := context.WithCancel(context.Background())
+	var first time.Duration
+	r.c.startGap = DefaultStartDelay
+	r.c.sleep = func(ctx context.Context, d time.Duration) error {
+		if first == 0 {
+			first = d
+			if r.g.Sets() != 0 {
+				t.Error("the screens were written before the delay")
+			}
+			cancel()
+		}
+		return ctx.Err()
+	}
+	if err := r.c.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if first != DefaultStartDelay || r.g.Sets() != 0 {
+		t.Fatalf("first sleep = %s, writes = %d", first, r.g.Sets())
 	}
 }

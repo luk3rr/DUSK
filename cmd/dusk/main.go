@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"dusk/internal/config"
+	"dusk/internal/controller"
 	"dusk/internal/daemon"
 	"dusk/internal/ddc"
 	"dusk/internal/gamma"
@@ -266,6 +267,7 @@ func runDaemon(ctx context.Context, args []string, r ddc.Runner, stderr io.Write
 		DDC:        r,
 		Gamma:      gamma.Lazy(gammaConnect),
 		Log:        slog.New(slog.NewTextHandler(stderr, nil)),
+		StartDelay: controller.DefaultStartDelay,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, "dusk:", err)

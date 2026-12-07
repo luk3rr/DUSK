@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"time"
 
 	"dusk/internal/config"
 	"dusk/internal/controller"
@@ -25,6 +26,7 @@ type Params struct {
 	DDC        ddc.Runner    // runs ddcutil (only used by monitors with brightness = "ddc")
 	Gamma      gamma.Backend // software color; nil means no backend
 	Log        *slog.Logger
+	StartDelay time.Duration // before the screens are first touched
 }
 
 // Daemon answers control requests for a running Controller.
@@ -123,7 +125,8 @@ func Run(ctx context.Context, p Params) error {
 		Discover: func(ctx context.Context) ([]ddc.Display, error) {
 			return monitors.Discover(ctx, p.DDC)
 		},
-		Log: log,
+		Log:        log,
+		StartDelay: p.StartDelay,
 	})
 	d := &Daemon{ConfigPath: p.ConfigPath, Ctl: ctl, LoadConfig: config.Load, Stop: cancel, Log: log}
 

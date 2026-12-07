@@ -182,8 +182,8 @@ func (b *Backend) withSerial(ctx context.Context, fn func(serial uint32) error) 
 	}
 	old := b.currentSerial()
 	err := fn(old)
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
 	if _, rerr := b.Outputs(ctx); rerr != nil {
 		return err

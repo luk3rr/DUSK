@@ -9,6 +9,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -26,6 +27,9 @@ import (
 const (
 	defaultMinWriteInterval = 2 * time.Second // between DDC writes
 	defaultStepDelay        = 40 * time.Millisecond
+	defaultWriteGap         = 50 * time.Millisecond // between gamma writes, across all screens
+	baseStallWait           = time.Minute
+	maxStallWait            = 10 * time.Minute
 	maxStepsPerTick         = 300
 	offlineRescanInterval   = time.Minute
 	failuresBeforeOffline   = 3
@@ -39,6 +43,13 @@ const (
 	divergencesToWarn   = 3
 )
 
+// DefaultStartDelay is how long the daemon lets the desktop settle before it
+// touches the screens: a ramp written while Mutter is still setting up the
+// monitors can freeze GNOME Shell.
+const DefaultStartDelay = 15 * time.Second
+
+var errStalled = errors.New("mutter is not responding; color changes are suspended")
+
 // Options holds the Controller's dependencies.
 type Options struct {
 	Config   *config.Config
@@ -50,6 +61,8 @@ type Options struct {
 
 	MinWriteInterval time.Duration // between DDC writes, default 2 s
 	StepDelay        time.Duration // between gamma steps, default 40 ms
+	WriteGap         time.Duration // between gamma writes of any screen, default 50 ms
+	StartDelay       time.Duration // before the first pass of Run, default none
 }
 
 type monState struct {
@@ -85,6 +98,13 @@ type Controller struct {
 	log      *slog.Logger
 	minWrite time.Duration
 	stepWait time.Duration
+	writeGap time.Duration
+	startGap time.Duration
+
+	writeMu      sync.Mutex // one gamma write at a time
+	stallMu      sync.Mutex
+	stalls       int
+	stalledUntil time.Time
 
 	cfg atomic.Pointer[config.Config]
 
@@ -98,7 +118,7 @@ type Controller struct {
 	nightActive bool
 
 	paused         atomic.Bool
-	pausedRestored bool
+	pausedRestored atomic.Bool
 	rescanNow      atomic.Bool // monitors changed (hotplug, resume): rescan and reapply
 	kick           chan struct{}
 	statusMu       sync.Mutex
@@ -166,6 +186,8 @@ func New(o Options) *Controller {
 		log:      o.Log,
 		minWrite: o.MinWriteInterval,
 		stepWait: o.StepDelay,
+		writeGap: o.WriteGap,
+		startGap: o.StartDelay,
 		mons:     map[string]*monState{},
 		kick:     make(chan struct{}, 1),
 	}
@@ -183,6 +205,9 @@ func New(o Options) *Controller {
 	}
 	if c.stepWait <= 0 {
 		c.stepWait = defaultStepDelay
+	}
+	if c.writeGap <= 0 {
+		c.writeGap = defaultWriteGap
 	}
 	c.cfg.Store(o.Config)
 	return c
@@ -224,6 +249,10 @@ func (c *Controller) Run(ctx context.Context) error {
 			}
 		}()
 	}
+	if err := c.settle(ctx); err != nil {
+		c.Shutdown()
+		return nil
+	}
 	for {
 		c.Tick(ctx)
 		if err := c.wait(ctx, c.cfg.Load().PollInterval); err != nil {
@@ -234,10 +263,75 @@ func (c *Controller) Run(ctx context.Context) error {
 	return nil
 }
 
+func (c *Controller) settle(ctx context.Context) error {
+	if c.startGap <= 0 {
+		return nil
+	}
+	c.log.Info("waiting for the desktop to settle", "delay", c.startGap)
+	c.statusMu.Lock()
+	c.status.Warnings = []string{fmt.Sprintf("starting: waiting %s for the desktop to settle", c.startGap)}
+	c.statusMu.Unlock()
+	_ = c.sleep(ctx, c.startGap)
+	return ctx.Err()
+}
+
+func (c *Controller) stalled() bool {
+	c.stallMu.Lock()
+	defer c.stallMu.Unlock()
+	return c.now().Before(c.stalledUntil)
+}
+
+// noteStall suspends every call to the backend when one of them timed out.
+func (c *Controller) noteStall(err error) {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	c.stallMu.Lock()
+	defer c.stallMu.Unlock()
+	if c.now().Before(c.stalledUntil) {
+		return
+	}
+	c.stalls++
+	wait := baseStallWait
+	for i := 1; i < c.stalls && wait < maxStallWait; i++ {
+		wait *= 2
+	}
+	wait = min(wait, maxStallWait)
+	c.stalledUntil = c.now().Add(wait)
+	c.log.Warn("mutter is not responding; suspending color changes", "retry_in", wait)
+}
+
+func (c *Controller) readRamp(ctx context.Context, o gamma.Output) (gamma.Ramp, error) {
+	if c.stalled() {
+		return gamma.Ramp{}, errStalled
+	}
+	r, err := c.gamma.Get(ctx, o)
+	c.noteStall(err)
+	return r, err
+}
+
+// writeRamp sends one ramp at a time and leaves a gap before the next one.
+func (c *Controller) writeRamp(ctx context.Context, o gamma.Output, r gamma.Ramp) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.stalled() {
+		return errStalled
+	}
+	if err := c.gamma.Set(ctx, o, r); err != nil {
+		c.noteStall(err)
+		return err
+	}
+	c.stallMu.Lock()
+	c.stalls = 0
+	c.stallMu.Unlock()
+	_ = c.sleep(ctx, c.writeGap)
+	return nil
+}
+
 // Pause puts the screens back to their normal colors and freezes all changes until Resume.
 func (c *Controller) Pause() {
 	if !c.paused.Swap(true) {
-		c.pausedRestored = false
+		c.pausedRestored.Store(false)
 		c.log.Info("paused")
 		c.Wake()
 	}
@@ -314,6 +408,10 @@ func backoff(fails int) time.Duration {
 }
 
 func (c *Controller) fail(m *monState, err error) {
+	if errors.Is(err, errStalled) {
+		m.hasApply = false
+		return
+	}
 	m.fails++
 	m.known = false
 	m.hasApply = false // do not trust what is on the screen after a failure
@@ -325,6 +423,9 @@ func (c *Controller) fail(m *monState, err error) {
 
 // maybeRescan refreshes the list of screens (and DDC displays when a monitor needs them).
 func (c *Controller) maybeRescan(ctx context.Context, now time.Time, cfg *config.Config) {
+	if c.stalled() {
+		return
+	}
 	event := c.rescanNow.Swap(false)
 	wantDDC := needsDDC(cfg) && c.discover != nil
 	due := !c.scanned || event || (wantDDC && !c.ddcScanned)
@@ -345,6 +446,7 @@ func (c *Controller) maybeRescan(ctx context.Context, now time.Time, cfg *config
 	c.lastRescan = now
 	if c.gamma != nil {
 		outs, err := c.gamma.Outputs(ctx)
+		c.noteStall(err)
 		if err != nil {
 			if c.backendErr == "" {
 				c.log.Warn("cannot list the screens; will retry", "error", err)
@@ -436,6 +538,9 @@ func (c *Controller) publish(cfg *config.Config, now time.Time, intensity float6
 	if c.backendErr != "" {
 		st.Warnings = append(st.Warnings, "no software color backend: "+c.backendErr)
 	}
+	if c.stalled() {
+		st.Warnings = append(st.Warnings, errStalled.Error())
+	}
 	sort.Slice(jobs, func(a, b int) bool { return jobs[a].res.Output.Name < jobs[b].res.Output.Name })
 	for _, m := range jobs {
 		mon := m.res.Monitor
@@ -475,15 +580,19 @@ func (c *Controller) publish(cfg *config.Config, now time.Time, intensity float6
 
 // restoreWhilePaused puts every touched screen back to the identity ramp, once per pause.
 func (c *Controller) restoreWhilePaused(ctx context.Context) {
-	if c.pausedRestored {
+	if c.pausedRestored.Load() || c.stalled() {
 		return
 	}
-	c.pausedRestored = true
+	c.pausedRestored.Store(true)
 	for _, m := range c.mons {
 		if m.size == 0 {
 			continue
 		}
-		if err := c.gamma.Set(ctx, m.res.Output, gamma.Identity(m.size)); err != nil {
+		if err := c.writeRamp(ctx, m.res.Output, gamma.Identity(m.size)); err != nil {
+			if c.stalled() {
+				c.pausedRestored.Store(false)
+				return
+			}
 			c.log.Warn("restoring colors on pause", "screen", m.res.Output.Name, "error", err)
 		}
 		m.cur, m.curSW, m.hasApply = [3]int{100, 100, 100}, 100, false
@@ -492,7 +601,7 @@ func (c *Controller) restoreWhilePaused(ctx context.Context) {
 
 func (c *Controller) applyRamp(ctx context.Context, m *monState, floor int) error {
 	r := gamma.Build(m.size, float64(m.cur[0])/100, float64(m.cur[1])/100, float64(m.cur[2])/100, gamma.BrightnessScale(m.curSW, floor))
-	if err := c.gamma.Set(ctx, m.res.Output, r); err != nil {
+	if err := c.writeRamp(ctx, m.res.Output, r); err != nil {
 		return err
 	}
 	m.applied, m.hasApply = r, true
@@ -504,11 +613,11 @@ func (c *Controller) applyRamp(ctx context.Context, m *monState, floor int) erro
 func (c *Controller) converge(ctx context.Context, m *monState, cfg *config.Config) {
 	mon := m.res.Monitor
 	now := c.now()
-	if now.Before(m.until) || c.gamma == nil || c.backendErr != "" {
+	if now.Before(m.until) || c.gamma == nil || c.backendErr != "" || c.stalled() {
 		return
 	}
 	if m.size == 0 {
-		r, err := c.gamma.Get(ctx, m.res.Output)
+		r, err := c.readRamp(ctx, m.res.Output)
 		if err != nil {
 			c.fail(m, err)
 			return
@@ -516,7 +625,7 @@ func (c *Controller) converge(ctx context.Context, m *monState, cfg *config.Conf
 		m.size = r.Len()
 	}
 	if m.hasApply && now.Sub(m.checked) >= gammaVerifyInterval {
-		got, err := c.gamma.Get(ctx, m.res.Output)
+		got, err := c.readRamp(ctx, m.res.Output)
 		if err != nil {
 			c.fail(m, err)
 			return
@@ -620,9 +729,13 @@ func (c *Controller) convergeDDC(ctx context.Context, m *monState, target int, c
 func (c *Controller) Shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	// One more attempt even if suspended: Mutter may have recovered.
+	c.stallMu.Lock()
+	c.stalledUntil = time.Time{}
+	c.stallMu.Unlock()
 	for name, m := range c.mons {
-		if c.gamma != nil && m.size > 0 {
-			if err := c.gamma.Set(ctx, m.res.Output, gamma.Identity(m.size)); err != nil {
+		if c.gamma != nil && m.size > 0 && !c.stalled() {
+			if err := c.writeRamp(ctx, m.res.Output, gamma.Identity(m.size)); err != nil {
 				c.log.Warn("restoring colors on shutdown", "screen", name, "error", err)
 			} else {
 				c.log.Info("colors restored on shutdown", "screen", name)

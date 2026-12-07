@@ -176,3 +176,19 @@ func TestWatchForwardsAndStops(t *testing.T) {
 		t.Fatal("Watch did not stop")
 	}
 }
+
+func TestSetTimeoutIsNotFollowedByMoreCalls(t *testing.T) {
+	f := &fakeConn{serial: 7, failSet: func(uint32) error { return context.DeadlineExceeded }}
+	b := New(f)
+	if _, err := b.Outputs(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.calls = nil
+	err := b.Set(context.Background(), gamma.Output{CRTC: 0}, gamma.Identity(4))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(f.calls) != 1 {
+		t.Fatalf("calls = %v", f.calls)
+	}
+}
